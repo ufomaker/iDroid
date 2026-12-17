@@ -81,12 +81,14 @@ struct ParsedSig {
   char ident[256];
   char team[64];
   uint64_t slice_offset;
+  uint64_t superblob_file_off;  // file offset of CS_SuperBlob (for on-demand CS_OPS_BLOB)
+  uint64_t cd_file_off;         // file offset of chosen SHA-256 CodeDirectory (for on-demand CDHash)
   uint8_t cdhash[20];
   bool has_cdhash;
   uint32_t cd_off;     // byte offset of chosen SHA-256 CodeDirectory within superblob
-  uint32_t cd_len;     // byte length of chosen SHA-256 CodeDirectory within superblob
+  uint32_t cd_len;     // byte length of chosen SHA-256 CodeDirectory
   bool cd_pending;     // true when cdhash is deferred until ensure_cdhash()
-  uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) for CS_OPS_BLOB
+  uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) when keep_superblob=true; nullptr otherwise
   uint32_t superblob_len;
   uint8_t* ents;       // XML entitlements blob, with its header
   uint32_t ents_len;
@@ -102,29 +104,64 @@ inline void free_parsed_sig(ParsedSig* s) {
   s->superblob = nullptr;
   s->ents = nullptr;
   s->der = nullptr;
+  s->superblob_file_off = 0;
   s->superblob_len = 0;
   s->ents_len = 0;
   s->der_len = 0;
+  s->cd_file_off = 0;
   s->cd_off = 0;
   s->cd_len = 0;
   s->cd_pending = false;
 }
 
 // Computes the SHA-256 CDHash lazily when parse_macho_signature() was called with
-// eager_cdhash=false. Returns whether s->cdhash holds a valid 20-byte digest.
-inline bool ensure_cdhash(ParsedSig* s) {
+// eager_cdhash=false. When keep_superblob=false, callers pass an open `fd` to the image
+// so the CodeDirectory can be read on demand without retaining the whole superblob in RAM.
+inline bool ensure_cdhash(ParsedSig* s, int fd = -1) {
   if (!s) return false;
   if (s->has_cdhash) return true;
-  if (!s->cd_pending || !s->superblob || s->cd_off > s->superblob_len ||
-      s->cd_len > s->superblob_len - s->cd_off) {
+  if (!s->cd_pending || s->cd_len == 0 || s->cd_len > kMaxSigBytes) {
     s->cd_pending = false;
     return false;
   }
   uint8_t digest[32];
-  sha256(s->superblob + s->cd_off, s->cd_len, digest);
+  if (s->superblob) {
+    if (s->cd_off > s->superblob_len || s->cd_len > s->superblob_len - s->cd_off) {
+      s->cd_pending = false;
+      return false;
+    }
+    sha256(s->superblob + s->cd_off, s->cd_len, digest);
+  } else {
+    if (fd < 0) return false;
+    uint8_t* buf = static_cast<uint8_t*>(malloc(s->cd_len));
+    if (!buf) return false;
+    bool ok = pread(fd, buf, s->cd_len, static_cast<off_t>(s->cd_file_off)) ==
+              static_cast<ssize_t>(s->cd_len);
+    if (ok) sha256(buf, s->cd_len, digest);
+    free(buf);
+    if (!ok) return false;
+  }
   memcpy(s->cdhash, digest, 20);
   s->has_cdhash = true;
   s->cd_pending = false;
+  return true;
+}
+
+// Reads the embedded CS_SuperBlob on demand when keep_superblob=false.
+// Caller owns *out (free()).
+inline bool read_superblob(int fd, const ParsedSig& s, uint8_t** out) {
+  if (!out) return false;
+  *out = nullptr;
+  if (fd < 0 || s.superblob_len < 12 || s.superblob_len > kMaxSigBytes) return false;
+  uint8_t* buf = static_cast<uint8_t*>(malloc(s.superblob_len));
+  if (!buf) return false;
+  if (pread(fd, buf, s.superblob_len, static_cast<off_t>(s.superblob_file_off)) !=
+          static_cast<ssize_t>(s.superblob_len) ||
+      be32(buf) != 0xfade0cc0) {
+    free(buf);
+    return false;
+  }
+  *out = buf;
   return true;
 }
 
@@ -147,9 +184,10 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
 
 // Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
 // When eager_cdhash is false, SHA-256 hashing of the CodeDirectory is deferred until
-// ensure_cdhash(s) is called (avoiding expensive hashing when callers only need
-// entitlements, identity, or team ID).
-inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true) {
+// ensure_cdhash(s, fd) is called. When keep_superblob is false, the raw superblob is
+// freed immediately and only its file offsets/lengths are recorded for on-demand reads.
+inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true,
+                                  bool keep_superblob = true) {
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
@@ -188,7 +226,11 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
                   static_cast<ssize_t>(datasize) &&
               be32(blob) == 0xfade0cc0) {
             uint32_t slen = be32(blob + 4);
-            if (slen >= 12 && slen <= datasize) replace_blob(&s->superblob, &s->superblob_len, blob, slen);
+            if (slen >= 12 && slen <= datasize) {
+              s->superblob_file_off = base + dataoff;
+              s->superblob_len = slen;
+              if (keep_superblob) replace_blob(&s->superblob, &s->superblob_len, blob, slen);
+            }
             uint32_t count = be32(blob + 8);
             uint32_t max_count = (datasize - 12) / 8;
             if (count > max_count) count = max_count;
@@ -213,10 +255,11 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
                   ok = true;
                 }
                 if (htype == 2 && !best_sha256) {
-                  if (!eager_cdhash && s->superblob && boff <= s->superblob_len &&
+                  if (!eager_cdhash && boff <= s->superblob_len &&
                       blen <= s->superblob_len - boff) {
                     s->cd_off = boff;
                     s->cd_len = blen;
+                    s->cd_file_off = base + dataoff + boff;
                     s->cd_pending = true;
                   } else {
                     uint8_t digest[32];

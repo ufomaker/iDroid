@@ -10,11 +10,17 @@
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <new>
 #include <climits>
 #include <cstring>
@@ -123,21 +129,55 @@ constexpr int kWlHash = 8192;  // power of 2, >= 2 * kMaxKqs
 constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_WL_SYNC_WAKE = 0x8,
                    NOTE_WL_END_OWNERSHIP = 0x20, NOTE_WL_DISCOVER_OWNER = 0x80,
                    NOTE_WL_IGNORE_ESTALE = 0x100, NOTE_WL_DISCOVER_INTERMEDIATE = 0x200;
+
+// A sparse set of unconnected streams. A dup shares the socket's serial even
+// after the original descriptor is closed, including above kSockBits.
+struct WaitingSocket { int fd; uint64_t serial; };
+
+// Large per-process tables kept on a MADV_WIPEONFORK anonymous mapping rather than .bss:
+// fork() neither write-protects the parent's pages (no COW TLB shootdowns in launchd) nor
+// copies their PTEs to the child, and reset_after_fork() skips zeroing them on fork().
+// Unused slots remain zero-filled (used == false); free_knote() callers value-initialize each
+// allocated Knote (`g_knotes[i] = {}`) so edge_fd = -1 and timer_pos = -1.
+struct Tables {
+  std::atomic<uint32_t> wl_seq[kMaxKnotes];
+  uint32_t wl_waiters[kMaxKnotes];
+  Knote knotes[kMaxKnotes];
+  Kq kqs[kMaxKqs];
+  int32_t wl_hash[kWlHash];
+  WaitingSocket waiting[kMaxKnotes];
+  int16_t timer_knotes[kMaxKnotes];
+};
+
+bool g_tables_wipe_on_fork = false;
+pid_t g_tables_pid = 0;
+
+Tables* alloc_tables() {
+  const size_t bytes = (sizeof(Tables) + 4095u) & ~size_t{4095};
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) abort();
+  g_tables_wipe_on_fork = (madvise(p, bytes, MADV_WIPEONFORK) == 0);
+  g_tables_pid = getpid();
+  return static_cast<Tables*>(p);
+}
+
+Tables* const g_t = alloc_tables();
 // Per-knote sync-wait futexes so NOTE_WL_SYNC_WAKE wakes only its own waiter instead of
 // thundering-herding every thread sleeping on any workloop in the process.
-std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
-uint32_t g_wl_waiters[kMaxKnotes];
-Knote g_knotes[kMaxKnotes];
+auto& g_wl_seq = g_t->wl_seq;
+auto& g_wl_waiters = g_t->wl_waiters;
+auto& g_knotes = g_t->knotes;
 std::vector<int> g_replacing;  // one entry per concurrent dup2/dup3, under g_lock
+std::vector<int> g_edge_fds;   // live edge_fd duplicates owned by knotes, closed on reset_after_fork
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
 int g_knote_end;
 int g_free_knote_hint;
-Kq g_kqs[kMaxKqs];
+auto& g_kqs = g_t->kqs;
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
-int32_t g_wl_hash[kWlHash];
+auto& g_wl_hash = g_t->wl_hash;
 int g_wl_tombstones;
 Lock g_lock;
 int g_workq_kq = -1;
@@ -247,13 +287,10 @@ int g_epoll = -1;
 pthread_t g_epoll_thread;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
-// A sparse set of unconnected streams. A dup shares the socket's serial even
-// after the original descriptor is closed, including above kSockBits.
-struct WaitingSocket { int fd; uint64_t serial; };
-WaitingSocket g_waiting[kMaxKnotes];
+auto& g_waiting = g_t->waiting;
 int g_nwaiting;
 uint64_t g_next_socket;
-int16_t g_timer_knotes[kMaxKnotes];
+auto& g_timer_knotes = g_t->timer_knotes;
 int g_ntimer_knotes = 0;
 uint64_t g_timer_next_deadline = UINT64_MAX;
 uint64_t g_timer_wake_mono_ns = UINT64_MAX;
@@ -523,13 +560,25 @@ int watch_edge(int i) {
   int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
   if (fd < 0) return d::err(errno);
   int err = register_edge(i, fd);
-  if (err) close(fd);
-  return err;
+  if (err) {
+    close(fd);
+    return err;
+  }
+  g_edge_fds.push_back(fd);
+  return 0;
 }
 
 void unwatch_edge(Knote& k) {
-  epoll_ctl(g_epoll, EPOLL_CTL_DEL, k.edge_fd, nullptr);
-  close(k.edge_fd);
+  const int fd = k.edge_fd;
+  epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+  close(fd);
+  for (size_t i = 0; i < g_edge_fds.size(); ++i) {
+    if (g_edge_fds[i] == fd) {
+      g_edge_fds[i] = g_edge_fds.back();
+      g_edge_fds.pop_back();
+      break;
+    }
+  }
   k.edge_fd = -1;
   k.edge_token = 0;
 }
@@ -2080,43 +2129,61 @@ void reset_after_fork() {
   g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd)
     if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
-  // Only what the parent used is written: the tables are megabytes, and a page that is
-  // written becomes this process's own (every guest process is a fork of its parent).
-  for (int i = 0; i < g_knote_end; ++i) {
-    if (g_knotes[i].used) {
-      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
-      g_knotes[i] = {};
+  for (int fd : g_edge_fds) close(fd);
+  g_edge_fds.clear();
+  const pid_t pid = getpid();
+  const bool forked = (pid != g_tables_pid);
+  g_tables_pid = pid;
+  if (forked && g_tables_wipe_on_fork) {
+    // MADV_WIPEONFORK already reset g_t's tables to clean zero pages without touching the
+    // parent's PTEs.
+    g_knote_end = 0;
+    g_free_knote_hint = 0;
+    g_wl_tombstones = 0;
+    g_kq_end = 0;
+  } else {
+    const size_t bytes = (sizeof(Tables) + 4095u) & ~size_t{4095};
+    if (madvise(g_t, bytes, MADV_DONTNEED) == 0) {
+      g_knote_end = 0;
+      g_free_knote_hint = 0;
+      g_wl_tombstones = 0;
+      g_kq_end = 0;
+    } else {
+      // Fallback if MADV_DONTNEED fails: clear only the ranges this process used.
+      for (int i = 0; i < g_knote_end; ++i) {
+        if (g_knotes[i].used) g_knotes[i] = {};
+        if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
+      }
+      g_knote_end = 0;
+      g_free_knote_hint = 0;
+      for (int i = 0; i < g_kq_end; ++i) {
+        Kq& q = g_kqs[i];
+        if (!q.used) continue;
+        q.used = false;
+        q.workq = false;
+        q.fd = -1;
+        q.knote_head = 0;
+        q.active_refs = 0;
+        q.waiters.store(0, std::memory_order_relaxed);
+        q.wl_id = 0;
+        q.servicing = false;
+        q.servicer = 0;
+        q.requested = false;
+        q.wl_qos = 0;
+        q.owner = 0;
+        q.held = false;
+      }
+      if (g_kq_end > 0) {
+        for (auto& v : g_wl_hash)
+          if (v) v = 0;
+        g_wl_tombstones = 0;
+        g_kq_end = 0;
+      }
     }
-    if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
   }
-  g_knote_end = 0;
-  g_free_knote_hint = 0;
   for (auto entry : g_queue_fds) close(entry.fd);
   g_queue_fds.clear();
   g_replacing.clear();
-  for (int i = 0; i < g_kq_end; ++i) {
-    Kq& q = g_kqs[i];
-    if (!q.used) continue;
-    q.used = false;
-    q.workq = false;
-    q.fd = -1;
-    q.knote_head = 0;
-    q.active_refs = 0;
-    q.waiters.store(0, std::memory_order_relaxed);
-    q.wl_id = 0;
-    q.servicing = false;
-    q.servicer = 0;
-    q.requested = false;
-    q.wl_qos = 0;
-    q.owner = 0;
-    q.held = false;
-  }
-  if (g_kq_end > 0) {
-    for (auto& v : g_wl_hash)
-      if (v) v = 0;
-    g_wl_tombstones = 0;
-    g_kq_end = 0;
-  }
   g_workq_kq = -1;
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;

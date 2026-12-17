@@ -53,6 +53,8 @@ struct Hold {
 void quiesce_others();
 // Clears process-local quiesce state in a forked child before it takes any shm::Lock.
 void reset_after_fork();
+// Invalidates the calling thread's cached TID (used around CLONE_VM|CLONE_VFORK helpers).
+void clear_tid_cache();
 
 // Retains process-local quiescence participation across post-unlock shared-state work
 // (such as flushing deferred IPC futex wakes and handles after releasing ipc::g->lock).

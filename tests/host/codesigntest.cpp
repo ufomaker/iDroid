@@ -311,6 +311,40 @@ int main() {
     cp::free_parsed_sig(&sig_no_sha256);
   }
 
+  // 7. On-demand superblob and CDHash when keep_superblob=false (no superblob retained in RAM).
+  {
+    auto cd = build_codedir(0x20400, 2, "com.example.ondemand", true, "ONDEMAND1", true);
+    const char* xml = "<plist><dict><key>k</key><true/></dict></plist>";
+    auto sb = build_superblob({
+        {0, cd},
+        {5, build_blob(0xfade7171, xml, strlen(xml))},
+    });
+    int fd = make_memfd(build_thin_macho(sb));
+    cp::ParsedSig sig{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig, /*eager_cdhash=*/false,
+                                               /*keep_superblob=*/false),
+          "keep_superblob=false parse succeeds");
+    check(sig.superblob == nullptr && sig.superblob_len == sb.size(),
+          "keep_superblob=false retains length/offset without allocating superblob");
+    check(strcmp(sig.ident, "com.example.ondemand") == 0 && strcmp(sig.team, "ONDEMAND1") == 0 &&
+              sig.ents_len == 8 + strlen(xml),
+          "keep_superblob=false keeps ident, team, and entitlements");
+    check(!sig.has_cdhash && sig.cd_pending && !cp::ensure_cdhash(&sig, -1),
+          "ensure_cdhash requires fd when superblob is not retained");
+    uint8_t want_sha[32];
+    cp::sha256(cd.data(), cd.size(), want_sha);
+    check(cp::ensure_cdhash(&sig, fd) && sig.has_cdhash && !sig.cd_pending &&
+              memcmp(sig.cdhash, want_sha, 20) == 0,
+          "ensure_cdhash reads CodeDirectory from fd and matches SHA-256");
+    uint8_t* raw_sb = nullptr;
+    check(cp::read_superblob(fd, sig, &raw_sb) && raw_sb != nullptr &&
+              memcmp(raw_sb, sb.data(), sb.size()) == 0,
+          "read_superblob reads exact embedded CS_SuperBlob on demand");
+    free(raw_sb);
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
+  }
+
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

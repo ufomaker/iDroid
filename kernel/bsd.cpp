@@ -1861,7 +1861,10 @@ Sys checked_truncate(const char* name, int64_t length) {
   } request{name, length, cr.euid, cr.egid, false};
   auto run = [](void* arg) -> int {
     auto& r = *static_cast<Request*>(arg);
-    if (r.private_table) close(0);
+    if (r.private_table) {
+      close(0);
+      shm::clear_tid_cache();
+    }
     int path = open(r.path, O_PATH | O_CLOEXEC);
     if (path < 0) return errno;
     char link[64];
@@ -1879,6 +1882,7 @@ Sys checked_truncate(const char* name, int64_t length) {
     request.private_table = true;
     alignas(16) char stack[16384];
     int pid = clone(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    shm::clear_tid_cache();
     if (pid < 0) return host(-1);
     int status, result;
     do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);

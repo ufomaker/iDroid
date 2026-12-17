@@ -4,21 +4,27 @@
 // Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is
 // verified; the firmware's binaries are all platform binaries.
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <new>
 
 #include "codesign_parse.h"
 #include "darwin.h"
+#include "lock.h"
 #include "log.h"
 #include "path.h"
 #include "pidfd.h"
 #include "proc.h"
 #include "trap.h"
+
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
 
 namespace idroid::trap {
 namespace {
@@ -44,15 +50,41 @@ FileId file_id(const struct stat& st) {
 
 struct Sig : codesign_parse::ParsedSig {
   uint32_t hash;
-  char path[path::kMax];
+  char* path;
   FileId file;  // zero: nothing at the path
 };
 
 constexpr int kCache = 512;
-std::mutex g_sig_mu;
-Sig g_cache[kCache];
-int g_next;
-int g_count;
+struct CacheState {
+  int next;
+  int count;
+  Sig slots[kCache];
+};
+
+Lock g_sig_mu;
+CacheState* g_state;
+bool g_cache_wipe_on_fork;
+
+CacheState* ensure_cache() {
+  if (g_state) return g_state;
+  const size_t bytes = (sizeof(CacheState) + 4095u) & ~size_t{4095};
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p != MAP_FAILED) {
+    g_cache_wipe_on_fork = (madvise(p, bytes, MADV_WIPEONFORK) == 0);
+    g_state = static_cast<CacheState*>(p);
+    return g_state;
+  }
+  g_cache_wipe_on_fork = false;
+  g_state = static_cast<CacheState*>(calloc(1, sizeof(CacheState)));
+  return g_state;
+}
+
+void free_sig_slot(Sig* s) {
+  if (!s) return;
+  free(s->path);
+  s->path = nullptr;
+  codesign_parse::free_parsed_sig(s);
+}
 
 uint32_t path_hash(const char* s) {
   uint32_t h = 2166136261u;
@@ -85,21 +117,37 @@ int open_image(const proc::ExecImage& img, const FileId& want) {
   return fd;
 }
 
-Sig* find(uint32_t h, const char* guest_path, const FileId& file) {
-  for (int i = 0; i < g_count; ++i) {
-    Sig& c = g_cache[i];
-    if (c.hash == h && c.file == file && strcmp(c.path, guest_path) == 0) return &c;
+Sig* find(CacheState* st, uint32_t h, const char* guest_path, const FileId& file) {
+  for (int i = 0; i < st->count; ++i) {
+    Sig& c = st->slots[i];
+    if (c.hash == h && c.file == file && c.path && strcmp(c.path, guest_path) == 0) return &c;
   }
   return nullptr;
+}
+
+// Opens the file matching `want` (re-resolving guest_path, or falling back to img when replaced).
+int open_sig_fd(const char* guest_path, const proc::ExecImage* img, const FileId& want) {
+  char hp[path::kMax];
+  if (path::resolve(guest_path, true, hp) == 0) {
+    int fd = open(hp, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      struct stat st;
+      if (want.ino == 0 || (fstat(fd, &st) == 0 && file_id(st) == want)) return fd;
+      close(fd);
+    }
+  }
+  if (img && want.ino) return open_image(*img, want);
+  return -1;
 }
 
 // The signature of the executable at guest_path, or, given img, of the file a process
 // started from it runs (which may since have been replaced at that path).
 Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
+  CacheState* cache = ensure_cache();
   const uint32_t h = path_hash(guest_path);
   const FileId ran = img ? FileId{img->dev, img->ino, img->size, img->mtime_ns} : FileId{};
   if (ran.ino)
-    if (Sig* c = find(h, guest_path, ran)) return c;
+    if (Sig* c = find(cache, h, guest_path, ran)) return c;
   char hp[path::kMax];
   const bool resolved = path::resolve(guest_path, true, hp) == 0;
   struct stat st;
@@ -114,20 +162,20 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
            guest_path, img->host_pid);
   }
   if (fd < 0) {
-    if (Sig* c = find(h, guest_path, now)) return c;
+    if (Sig* c = find(cache, h, guest_path, now)) return c;
     if (resolved) fd = open(hp, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && fstat(fd, &st) == 0) now = file_id(st);
   }
-  const int idx = g_next++ % kCache;
-  if (g_count < kCache) ++g_count;
-  Sig& s = g_cache[idx];
-  codesign_parse::free_parsed_sig(&s);
+  const int idx = cache->next++ % kCache;
+  if (cache->count < kCache) ++cache->count;
+  Sig& s = cache->slots[idx];
+  free_sig_slot(&s);
   s = {};
   s.hash = h;
-  snprintf(s.path, sizeof s.path, "%s", guest_path);
+  s.path = strdup(guest_path);
   s.file = now;
   if (fd >= 0) {
-    codesign_parse::parse_macho_signature(fd, &s, /*eager_cdhash=*/false);
+    codesign_parse::parse_macho_signature(fd, &s, /*eager_cdhash=*/false, /*keep_superblob=*/false);
     close(fd);
   }
   return &s;
@@ -152,6 +200,17 @@ int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uadd
 
 }  // namespace
 
+void codesign_before_fork() { g_sig_mu.lock(); }
+
+void codesign_after_fork(bool child) {
+  if (!child) {
+    g_sig_mu.unlock();
+    return;
+  }
+  new (&g_sig_mu) Lock();
+  if (!g_cache_wipe_on_fork) g_state = nullptr;
+}
+
 // The value of an entitlement in a program's signature, read from the XML form
 // (<key>NAME</key> followed by the value): "" when the entitlement is absent or false, the
 // text of its first string when it is a string or a list of strings, "true" otherwise.
@@ -161,7 +220,7 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   proc::ExecImage img;
   char own[path::kMax];
   const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
-  std::lock_guard<std::mutex> lock(g_sig_mu);
+  Hold lock(g_sig_mu);
   const Sig* s = sig_of(guest_path, self ? &img : nullptr);
   if (!s->ents || s->ents_len <= 8) return false;
   char want[200];
@@ -209,35 +268,55 @@ Sys csops(Ctx&, const uint64_t* a) {
     }
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
-      std::lock_guard<std::mutex> lock(g_sig_mu);
+      Hold lock(g_sig_mu);
       Sig* s = sig_of(gpath, &img);
-      if (codesign_parse::ensure_cdhash(s)) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
+      bool ok = s->has_cdhash;
+      if (!ok && s->cd_pending) {
+        int fd = open_sig_fd(gpath, &img, s->file);
+        ok = codesign_parse::ensure_cdhash(s, fd);
+        if (fd >= 0) close(fd);
+      }
+      if (ok) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
       else memset(reinterpret_cast<void*>(uaddr), 0, 20);
       return Sys::ok();
     }
     case 6: {  // PIDOFFSET: Mach-O slice offset inside a fat binary (off_t)
       if (usize < 8) return Sys::fail(d::ERANGE_);
-      std::lock_guard<std::mutex> lock(g_sig_mu);
+      Hold lock(g_sig_mu);
       const Sig* s = sig_of(gpath, &img);
       uint64_t off = s->slice_offset;
       memcpy(reinterpret_cast<void*>(uaddr), &off, 8);
       return Sys::ok();
     }
     case 10: {  // BLOB: embedded CS_SuperBlob (0xfade0cc0)
-      std::lock_guard<std::mutex> lock(g_sig_mu);
+      Hold lock(g_sig_mu);
       const Sig* s = sig_of(gpath, &img);
-      if (!s->superblob) return Sys::fail(d::ENOENT_);
-      int e = copy_token(s->superblob, s->superblob_len, usize, uaddr);
+      if (s->superblob_len == 0) return Sys::fail(d::ENOENT_);
+      if (usize < 8) return Sys::fail(d::ERANGE_);
+      if (usize < s->superblob_len) {
+        uint8_t fake[8] = {};
+        uint32_t l = __builtin_bswap32(s->superblob_len);
+        memcpy(fake + 4, &l, 4);
+        memcpy(reinterpret_cast<void*>(uaddr), fake, 8);
+        return Sys::fail(d::ERANGE_);
+      }
+      int fd = open_sig_fd(gpath, &img, s->file);
+      uint8_t* blob = nullptr;
+      bool ok = codesign_parse::read_superblob(fd, *s, &blob);
+      if (fd >= 0) close(fd);
+      if (!ok) return Sys::fail(d::ENOENT_);
+      int e = copy_token(blob, s->superblob_len, usize, uaddr);
+      free(blob);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB
-      std::lock_guard<std::mutex> lock(g_sig_mu);
+      Hold lock(g_sig_mu);
       const Sig* s = sig_of(gpath, &img);
       int e = ops == 7 ? copy_token(s->ents, s->ents_len, usize, uaddr) : copy_token(s->der, s->der_len, usize, uaddr);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 11: case 14: {  // IDENTITY, TEAMID
-      std::lock_guard<std::mutex> lock(g_sig_mu);
+      Hold lock(g_sig_mu);
       const Sig* s = sig_of(gpath, &img);
       const char* id = ops == 11 ? s->ident : s->team;
       if (!id[0]) return Sys::fail(d::ENOENT_);

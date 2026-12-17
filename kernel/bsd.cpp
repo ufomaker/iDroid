@@ -106,11 +106,11 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
   char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = strlen(path::root());
+  size_t rl = path::root_len();
   if (strncmp(host, path::root(), rl) != 0) return false;
   strcpy(out, host[rl] ? host + rl : "/");
   return true;
@@ -129,17 +129,16 @@ bool disk_node(const char* host_path, bool* raw, uint32_t* rdev, char* image) {
 // Is host_path an open disk image? Gives the disk's device number.
 bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
   if (!host) return false;
-  char dir[path::kMax];
   // path::root() is absolute and has no trailing slash; its parent holds disks/.
-  snprintf(dir, sizeof dir, "%s", path::root());
-  char* slash = strrchr(dir, '/');
-  if (!slash) return false;
-  snprintf(slash, sizeof dir - (slash - dir), "/disks/");
-  size_t dlen = strlen(dir);
-  if (strncmp(host, dir, dlen) != 0) return false;
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  while (rl > 0 && root[rl - 1] != '/') --rl;
+  if (!rl) return false;
+  const size_t plen = rl - 1;
+  if (strncmp(host, root, plen) != 0 || strncmp(host + plen, "/disks/", 7) != 0) return false;
   bool raw;
   uint32_t dev = 0;
-  iokit::disk_node(host + dlen, &raw, &dev);
+  iokit::disk_node(host + plen + 7, &raw, &dev);
   if (rdev) *rdev = dev;
   return true;
 }
@@ -147,7 +146,7 @@ bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
 // Is fd an open disk (its image)? Gives the image's stat and the disk's device number.
 bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev = nullptr) {
   char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
@@ -419,7 +418,7 @@ int reopen_last_slot(int path, int flags) {
     return -1;
   }
   char link[64];
-  snprintf(link, sizeof link, "/proc/%d/fd/%d", pid, path);
+  path::format_proc_pid_fd(link, sizeof link, pid, path);
   int result = open(link, flags);
   error = errno;
   kill(pid, SIGKILL);
@@ -469,7 +468,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
       }
       if (S_ISREG(st.st_mode)) {
         char link[64];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+        path::format_proc_self_fd(link, sizeof link, path);
         shm::Hold mode_guard(*g_open_mode_lock);
         int error = write_denied(link, -1, cr.euid, cr.egid);
         int fd = -1;
@@ -480,7 +479,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
           if (moved >= 0) {
             close(path);
             path = moved;
-            snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+            path::format_proc_self_fd(link, sizeof link, path);
             fd = open(link, reopen);
             if (fd < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
           }
@@ -502,7 +501,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
     }
   }
   char link[64];
-  snprintf(link, sizeof link, "/proc/self/fd/%d", pinned);
+  path::format_proc_self_fd(link, sizeof link, pinned);
   int fd = open(link, reopen);
   int error = errno;
   Hold hold(g_open_lock);
@@ -580,7 +579,7 @@ int acquire_open(void* arg) {
     if (fstat(fd, &st)) return errno;
     if (S_ISREG(st.st_mode)) {
       char path[64];
-      snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+      path::format_proc_self_fd(path, sizeof path, fd);
       int writable = open(path, O_WRONLY | O_NONBLOCK);
       if (writable < 0) return errno;
       close(writable);
@@ -629,7 +628,7 @@ int truncate_locked(int fd, int flags) {
   // Resolve the transferred inode, even if the original name has moved.
   // Keep the caller's description read-only.
   char path[64];
-  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(path, sizeof path, fd);
   return truncate(path, 0);
 }
 
@@ -921,7 +920,7 @@ enum class MappingLock { None, Held, Unknown };
 
 MappingLock mapped_flock(int fd) {
   char path[64];
-  snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+  path::format_proc_self_fdinfo(path, sizeof path, fd);
   int info = open(path, O_RDONLY | O_CLOEXEC);
   if (info < 0) return MappingLock::Unknown;
   char buf[1024];
@@ -993,7 +992,7 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
   if (mode == O_WRONLY || (status & O_PATH)) return mmap(addr, len, prot, flags, fd, off);
   if (flags & MAP_PRIVATE) mode = O_RDONLY;
   MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
-  snprintf(request.path, sizeof request.path, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(request.path, sizeof request.path, fd);
   alignas(16) char stack[16384];
   int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
   if (pid < 0) return MAP_FAILED;
@@ -1415,16 +1414,24 @@ Sys do_getdirentries64(const uint64_t* a) {
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
     const uint8_t* block = gp<const uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
-    size_t at = 0;
-    bsd_fd::Listed e;
-    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
-      // "." and ".." are the folder itself and its parent, not entries of it: a path built
-      // from one names a folder other than the one the id is kept under.
-      if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
-      char g[path::kMax];
-      int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
-                       e.name);
-      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+    char g[path::kMax];
+    const size_t dlen = (dir[0] == '/' && dir[1] == '\0') ? 0 : strlen(dir);
+    if (dlen + 2 < sizeof g) {
+      if (dlen) memcpy(g, dir, dlen);
+      g[dlen] = '/';
+      const size_t base_len = dlen + 1;
+      size_t at = 0;
+      bsd_fd::Listed e;
+      while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+        // "." and ".." are the folder itself and its parent, not entries of it: a path built
+        // from one names a folder other than the one the id is kept under.
+        if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+        if (base_len + e.namlen < sizeof g) {
+          memcpy(g + base_len, e.name, e.namlen);
+          g[base_len + e.namlen] = '\0';
+          note_inode_path(fsid, e.ino, g);
+        }
+      }
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));
@@ -1868,7 +1875,7 @@ Sys checked_truncate(const char* name, int64_t length) {
     int path = open(r.path, O_PATH | O_CLOEXEC);
     if (path < 0) return errno;
     char link[64];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+    path::format_proc_self_fd(link, sizeof link, path);
     shm::Hold mode_guard(*g_open_mode_lock);
     int error = write_denied(link, -1, r.uid, r.gid);
     if (!error && truncate(link, r.length)) error = errno;
@@ -2366,7 +2373,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const char* hp = nullptr;
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
         char proc[64];
-        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        path::format_proc_self_fd(proc, sizeof proc, fd);
         ssize_t n = readlink(proc, hp_buf, sizeof hp_buf - 1);
         if (n > 0) { hp_buf[n] = 0; hp = hp_buf; }
       }

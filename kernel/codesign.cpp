@@ -105,7 +105,7 @@ int open_image(const proc::ExecImage& img, const FileId& want) {
     fd = pidfd::duplicate(img.host_pid, img.fd);
     if (fd < 0) {
       char p[64];
-      snprintf(p, sizeof p, "/proc/%d/fd/%d", img.host_pid, img.fd);
+      path::format_proc_pid_fd(p, sizeof p, img.host_pid, img.fd);
       fd = open(p, O_RDONLY | O_CLOEXEC);
     }
   }

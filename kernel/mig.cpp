@@ -19,6 +19,7 @@
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "path.h"
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
@@ -273,7 +274,7 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
   }
   uint64_t host_vsize = 0, rss = 0, hwm = 0;
   char path[48];
-  if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/status", hpid);
+  if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/status");
   else memcpy(path, "/proc/self/status", 18);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
@@ -297,7 +298,7 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
     }
   }
   if (!rss) {
-    if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/statm", hpid);
+    if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/statm");
     else memcpy(path, "/proc/self/statm", 17);
     int sfd = open(path, O_RDONLY | O_CLOEXEC);
     if (sfd >= 0) {
@@ -1260,21 +1261,36 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         int hp = proc::host_pid_of(target_pid);
         if (hp <= 0) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
         char maps_path[64];
-        snprintf(maps_path, sizeof maps_path, "/proc/%d/maps", hp);
+        path::format_proc_pid(maps_path, sizeof maps_path, hp, "/maps");
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          memobj::MapsReader reader(want, vm::kGuestLo, vm::guest_hi());
-          static thread_local char text[1 << 16];
-          for (;;) {
-            ssize_t got = read(fd, text, sizeof text);
-            if (got <= 0) break;
-            if (reader.take(text, static_cast<size_t>(got))) {
-              lo = reader.lo;
-              hi = reader.hi;
-              off = reader.offset;
-              prot = reader.prot;
-              shared = reader.shared;
-              break;
+          const uint64_t glo = vm::kGuestLo, ghi = vm::guest_hi();
+          if (!memobj::try_procmap_query(
+                  fd, want > glo ? want : glo,
+                  [&](uint64_t rlo, uint64_t rhi, uint64_t roff, int rprot, bool rshared, const char*) {
+                    if (rlo >= ghi) return false;
+                    if (rprot == 0) return true;
+                    lo = rlo < glo ? glo : rlo;
+                    hi = rhi;
+                    off = roff;
+                    prot = rprot;
+                    shared = rshared;
+                    return false;
+                  },
+                  0, /*need_name=*/false)) {
+            memobj::MapsReader reader(want, glo, ghi);
+            static thread_local char text[1 << 16];
+            for (;;) {
+              ssize_t got = read(fd, text, sizeof text);
+              if (got <= 0) break;
+              if (reader.take(text, static_cast<size_t>(got))) {
+                lo = reader.lo;
+                hi = reader.hi;
+                off = reader.offset;
+                prot = reader.prot;
+                shared = reader.shared;
+                break;
+              }
             }
           }
           close(fd);

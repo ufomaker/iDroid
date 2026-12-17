@@ -205,7 +205,7 @@ static const char* crtime_policy_path(const char* host_path, int fd, char* buf, 
   if (host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0) {
     link = host_path;
   } else if (!host_path && fd >= 0) {
-    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    path::format_proc_self_fd(proc, sizeof proc, fd);
     link = proc;
   }
   if (!link) return host_path;
@@ -250,7 +250,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
     struct ::stat st;
     if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
       char proc[32];
-      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+      path::format_proc_self_fd(proc, sizeof proc, fd);
       n = getxattr(proc, kCrtimeAttr, v, sizeof v);
     }
   } else {
@@ -298,7 +298,7 @@ bool is_macos_sealed_host_path(const char* host_path) {
 bool is_macos_sealed_fd(int fd) {
   if (!g_macos_ssv || fd < 0) return false;
   char proc[32], buf[4096];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, buf, sizeof buf - 1);
   if (n <= 0) return false;
   buf[n] = 0;
@@ -310,7 +310,7 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   const char* p = host_path;
   if (!p && fd >= 0) {
     char proc[32];
-    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    path::format_proc_self_fd(proc, sizeof proc, fd);
     ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
     if (n > 0) {
       fd_buf[n] = 0;
@@ -333,18 +333,23 @@ uint32_t default_owner(const char* host_path, int fd) {
   const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
   if (!host_path || through_fd) {
     char link[64];
-    if (!through_fd) snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
     ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
     if (n <= 0) return 0;
     buf[n] = 0;
     host_path = buf;
   }
-  const char* jbm = strstr(host_path, "/private/var/jb/var/mobile");
-  if (jbm && (jbm[26] == 0 || jbm[26] == '/')) return 501;
-  const char* m = strstr(host_path, "/private/var/mobile");
-  if (m && (m[19] == 0 || m[19] == '/')) return 501;
-  const char* u = strstr(host_path, "/Users/");
-  if (u && u[7] != 0 && strncmp(u + 7, "Shared", 6) != 0) return 501;
+  const size_t rl = path::root_len();
+  const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+  for (const char* s = strchr(p, '/'); s; s = strchr(s + 1, '/')) {
+    if (s[1] == 'p' && strncmp(s, "/private/var/", 13) == 0) {
+      if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return 501;
+      if (strncmp(s + 13, "jb/var/mobile", 13) == 0 && (s[26] == 0 || s[26] == '/')) return 501;
+    } else if (s[1] == 'U' && strncmp(s, "/Users/", 7) == 0 && s[7] != 0 &&
+               strncmp(s + 7, "Shared", 6) != 0) {
+      return 501;
+    }
+  }
   return 0;
 }
 
@@ -415,15 +420,23 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
+  const bool immutable = host_path && is_immutable_system_path(host_path);
   // WebKit counts a body once while its Blobs entry has at least one record link.
-  if (host_path && st.st_nlink && S_ISREG(st.st_mode) && strstr(host_path, "/Blobs/.idroid/")) {
-    uint32_t links;
-    ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
-                        : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
-    if (n == sizeof links) st.st_nlink = links;
+  if (!immutable && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
+    const size_t rl = path::root_len();
+    const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+    for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
+      if (b > host_path && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
+        uint32_t links;
+        ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
+                            : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
+        if (n == sizeof links) st.st_nlink = links;
+        break;
+      }
+    }
   }
   if (!need_owner && !need_mode) return;
-  if (host_path && is_immutable_system_path(host_path)) {
+  if (immutable) {
     if (need_owner) {
       st.st_uid = st.st_gid = 0;
       if (st.st_mode & (S_ISUID | S_ISGID)) {

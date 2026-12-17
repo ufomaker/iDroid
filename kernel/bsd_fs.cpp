@@ -137,11 +137,11 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
 
 int fd_guest_path(int fd, char* out) {
   char proc[64], host_path[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return d::EBADF_;
   host_path[n] = 0;
-  size_t rl = strlen(path::root());
+  size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) == 0) strcpy(out, host_path[rl] ? host_path + rl : "/");
   else strcpy(out, host_path);
   return 0;
@@ -681,8 +681,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
 }
 
 int xattr_name(const char* darwin_name, char* out, size_t cap) {
-  int n = snprintf(out, cap, "user.%s", darwin_name);
-  return n > 0 && static_cast<size_t>(n) < cap ? 0 : d::ENAMETOOLONG_;
+  const size_t nlen = strlen(darwin_name);
+  if (5 + nlen >= cap) return d::ENAMETOOLONG_;
+  memcpy(out, "user.", 5);
+  memcpy(out + 5, darwin_name, nlen + 1);
+  return 0;
 }
 
 // ---- setattrlist ------------------------------------------------------------------------
@@ -710,7 +713,7 @@ constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
 int hold_file(int fd) {
   if (fd < 0) return -1;
   char proc[32];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   return open(proc, O_PATH | O_CLOEXEC);
 }
 
@@ -740,7 +743,7 @@ bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
 // does on a file system that has none.
 Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64_t options) {
   char host_path[32];
-  snprintf(host_path, sizeof host_path, "/proc/self/fd/%d", held);
+  path::format_proc_self_fd(host_path, sizeof host_path, held);
   const int fd = -1;         // the helpers take the name
   const bool follow = true;  // of host_path, which is the file itself
   struct stat st;
@@ -982,36 +985,50 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
   DIR* d = opendir(host_dir);
   if (!d) return false;
   bool found = false;
-  while (dirent* de = readdir(d)) {
-    // The budget is what the walk may look at, and a folder is looked into for each of its
-    // entries: taken once per folder it was counting folders, and a wide one went past it.
-    if (--*budget <= 0) break;
-    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-    char h[path::kMax], g[path::kMax];
-    if (snprintf(h, sizeof h, "%s/%s", host_dir, de->d_name) >= static_cast<int>(sizeof h) ||
-        snprintf(g, sizeof g, "%s/%s", strcmp(guest_dir, "/") ? guest_dir : "", de->d_name) >= static_cast<int>(sizeof g))
-      continue;
-    struct stat st;
-    if (lstat(h, &st) != 0) continue;
-    if (static_cast<uint64_t>(st.st_ino) == ino && volume_dev(h) == fsid) {
-      // A single miss can visit thousands of entries and evict cached paths,
-      // including the rest of a bookmark's path. Keep only the hit.
-      record_inode_path(fsid, st.st_ino, g);
-      int n = snprintf(out, cap, "%s", g);
-      found = n > 0 && static_cast<size_t>(n) < cap;
-      break;
-    }
-    if (S_ISDIR(st.st_mode)) {
-      bool skipped = false;
-      for (size_t i = 0; i < n_skip; ++i) {
-        if (strcmp(g, skip_roots[i]) == 0) {
-          skipped = true;
+  char h[path::kMax], g[path::kMax];
+  const size_t hlen = strlen(host_dir);
+  const size_t glen = (guest_dir[0] == '/' && guest_dir[1] == '\0') ? 0 : strlen(guest_dir);
+  if (hlen + 2 < sizeof h && glen + 2 < sizeof g) {
+    memcpy(h, host_dir, hlen);
+    h[hlen] = '/';
+    const size_t hbase = hlen + 1;
+    if (glen) memcpy(g, guest_dir, glen);
+    g[glen] = '/';
+    const size_t gbase = glen + 1;
+    while (dirent* de = readdir(d)) {
+      // The budget is what the walk may look at, and a folder is looked into for each of its
+      // entries: taken once per folder it was counting folders, and a wide one went past it.
+      if (--*budget <= 0) break;
+      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      const size_t nlen = strlen(de->d_name);
+      if (hbase + nlen >= sizeof h || gbase + nlen >= sizeof g) continue;
+      memcpy(h + hbase, de->d_name, nlen + 1);
+      memcpy(g + gbase, de->d_name, nlen + 1);
+      struct stat st;
+      if (lstat(h, &st) != 0) continue;
+      if (static_cast<uint64_t>(st.st_ino) == ino && volume_dev(h) == fsid) {
+        // A single miss can visit thousands of entries and evict cached paths,
+        // including the rest of a bookmark's path. Keep only the hit.
+        record_inode_path(fsid, st.st_ino, g);
+        const size_t out_len = gbase + nlen;
+        if (out_len > 0 && out_len < cap) {
+          memcpy(out, g, out_len + 1);
+          found = true;
+        }
+        break;
+      }
+      if (S_ISDIR(st.st_mode)) {
+        bool skipped = false;
+        for (size_t i = 0; i < n_skip; ++i) {
+          if (strcmp(g, skip_roots[i]) == 0) {
+            skipped = true;
+            break;
+          }
+        }
+        if (!skipped && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget, skip_roots, n_skip)) {
+          found = true;
           break;
         }
-      }
-      if (!skipped && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget, skip_roots, n_skip)) {
-        found = true;
-        break;
       }
     }
   }
@@ -1149,7 +1166,7 @@ int32_t volume_dev(const char* host_path) {
 
 int32_t volume_dev(int fd) {
   char proc[64], host_path[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return -1;
   host_path[n] = 0;
@@ -1389,7 +1406,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
       }
       char name[32];
-      snprintf(name, sizeof name, "/proc/self/fd/%d", held);
+      path::format_proc_self_fd(name, sizeof name, held);
       struct stat before;
       if (fstat(held, &before) != 0) {
         *out = Sys::fail(d::err(errno));
@@ -1603,7 +1620,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         // Of a file: XNU refuses what is no vnode (a socket, a pipe, a kqueue) before it reads
         // the list. Those have no path on the host either: /proc names them "kind:[...]".
         char link[32], target[8];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", held);
+        path::format_proc_self_fd(link, sizeof link, held);
         if (readlink(link, target, sizeof target) > 0 && target[0] != '/') *out = Sys::fail(d::EINVAL_);
         else if (d::is_macos_sealed_fd(held)) *out = Sys::fail(d::EROFS_);
         else *out = do_setattrlist(held, a[1], a[2], a[3], a[4]);
@@ -1735,6 +1752,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       char dir_host[path::kMax];
       path::resolve(dir_guest, true, dir_host);
+      char ch[path::kMax], cg[path::kMax];
+      const size_t hlen = strlen(dir_host);
+      const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
+      if (hlen + 1 < sizeof ch) {
+        memcpy(ch, dir_host, hlen);
+        ch[hlen] = '/';
+      }
+      if (glen + 1 < sizeof cg) {
+        if (glen) memcpy(cg, dir_guest, glen);
+        cg[glen] = '/';
+      }
+      const size_t hbase = hlen + 1, gbase = glen + 1;
       uint64_t used = 0, count = 0;
       uint8_t dbuf[4096];
       while (true) {
@@ -1746,9 +1775,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-          char ch[path::kMax], cg[path::kMax];
-          snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
-          snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
+          const size_t nlen = strlen(de->d_name);
+          if (hbase < sizeof ch) {
+            const size_t hc = (nlen < sizeof ch - hbase) ? nlen : (sizeof ch - hbase - 1);
+            memcpy(ch + hbase, de->d_name, hc);
+            ch[hbase + hc] = '\0';
+          } else {
+            ch[0] = '\0';
+          }
+          if (gbase < sizeof cg) {
+            const size_t gc = (nlen < sizeof cg - gbase) ? nlen : (sizeof cg - gbase - 1);
+            memcpy(cg + gbase, de->d_name, gc);
+            cg[gbase + gc] = '\0';
+          } else {
+            cg[0] = '\0';
+          }
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
@@ -1852,7 +1893,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           int flags = fcntl(fd, F_GETFL);
           if (flags < 0 || !(flags & O_PATH)) return result;
           char proc[64];
-          snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+          path::format_proc_self_fd(proc, sizeof proc, fd);
           return listxattr(proc, buf, size);
         }
         return follow ? listxattr(hp, buf, size) : llistxattr(hp, buf, size);

@@ -5,6 +5,7 @@
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 struct stat;
@@ -12,6 +13,77 @@ struct stat;
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
+
+// Fast decimal formatters for hot /proc and shm paths (avoids __vfprintf overhead).
+inline char* append_u64(char* dst, char* end, uint64_t v) {
+  char tmp[24];
+  int n = 0;
+  do {
+    tmp[n++] = static_cast<char>('0' + (v % 10));
+    v /= 10;
+  } while (v);
+  while (n > 0 && dst < end) *dst++ = tmp[--n];
+  return dst;
+}
+
+inline char* append_int(char* dst, char* end, int v) {
+  if (v < 0) {
+    if (dst < end) *dst++ = '-';
+    return append_u64(dst, end, static_cast<uint64_t>(-static_cast<int64_t>(v)));
+  }
+  return append_u64(dst, end, static_cast<uint64_t>(v));
+}
+
+inline char* append_str(char* dst, char* end, const char* s, size_t len) {
+  const size_t room = dst < end ? static_cast<size_t>(end - dst) : 0;
+  const size_t n = len < room ? len : room;
+  if (n) memcpy(dst, s, n);
+  return dst + n;
+}
+
+inline void format_proc_self_fd(char* dst, size_t cap, int fd) {
+  if (!cap) return;
+  char* end = dst + cap - 1;
+  char* p = append_str(dst, end, "/proc/self/fd/", 14);
+  p = append_int(p, end, fd);
+  *p = '\0';
+}
+
+inline void format_proc_self_fdinfo(char* dst, size_t cap, int fd) {
+  if (!cap) return;
+  char* end = dst + cap - 1;
+  char* p = append_str(dst, end, "/proc/self/fdinfo/", 18);
+  p = append_int(p, end, fd);
+  *p = '\0';
+}
+
+inline void format_proc_pid(char* dst, size_t cap, int pid, const char* suffix) {
+  if (!cap) return;
+  char* end = dst + cap - 1;
+  char* p = append_str(dst, end, "/proc/", 6);
+  p = append_int(p, end, pid);
+  p = append_str(p, end, suffix, strlen(suffix));
+  *p = '\0';
+}
+
+inline void format_proc_pid_fd(char* dst, size_t cap, int pid, int fd) {
+  if (!cap) return;
+  char* end = dst + cap - 1;
+  char* p = append_str(dst, end, "/proc/", 6);
+  p = append_int(p, end, pid);
+  p = append_str(p, end, "/fd/", 4);
+  p = append_int(p, end, fd);
+  *p = '\0';
+}
+
+inline void format_shm_mem(char* dst, size_t cap, const char* shm, int id) {
+  if (!cap) return;
+  char* end = dst + cap - 1;
+  char* p = append_str(dst, end, shm, strlen(shm));
+  p = append_str(p, end, "/mem-", 5);
+  p = append_int(p, end, id);
+  *p = '\0';
+}
 
 // True when a guest path carries Darwin's "/.nofollow/" prefix (XNU CN_NOFOLLOW_ANY).
 inline bool has_nofollow_prefix(const char* guest) {

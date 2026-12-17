@@ -310,6 +310,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const fileindexerd = "com.apple.fileindexerd"
 	original[jobKey(fileindexerd)] = map[string]any{
 		"Label": fileindexerd, "MachServices": map[string]any{"com.apple.FileIndexer": true}}
+	const intelFlow = "com.apple.intelligenceflowd"
+	original[jobKey(intelFlow)] = map[string]any{
+		"Label": intelFlow, "MachServices": map[string]any{"com.apple.intelligenceflow.orchestrator": true}}
+	const symptomsDiag = "com.apple.symptomsd-diag"
+	original[jobKey(symptomsDiag)] = map[string]any{
+		"Label": symptomsDiag, "MachServices": map[string]any{"com.apple.aps.diagnosticpipeline.tasking": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -400,6 +406,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[jobKey(fileindexerd)] != nil {
 		t.Error("fileindexerd still holds its Mach services")
 	}
+	if jobs[jobKey(intelFlow)] != nil {
+		t.Error("intelligenceflowd still holds its Mach services")
+	}
+	if jobs[jobKey(symptomsDiag)] != nil {
+		t.Error("symptomsd-diag still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -424,6 +436,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if disabled[fileindexerd] != true {
 		t.Error("fileindexerd not in disabled.plist")
+	}
+	if disabled[intelFlow] != true {
+		t.Error("intelligenceflowd not in disabled.plist")
+	}
+	if disabled[symptomsDiag] != true {
+		t.Error("symptomsd-diag not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")

@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v28\n"
+const launchdPruneVersion = "p1-2-v29\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -60,6 +60,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.nanotimekitcompaniond",
 	"com.apple.watchpresenced",
 	"com.apple.visioncompaniond",
+	"com.apple.companionappd",
 
 	// Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
 	// talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
@@ -97,6 +98,7 @@ var launchdDisabledLabels = []string{
 
 	// OTA / crash reporters / daemons that immediately brk on unsupported host features.
 	"com.apple.OTACrashCopier",
+	"com.apple.OTATaskingAgent",
 	"com.apple.mobile.softwareupdated",
 	"com.apple.DumpBasebandCrash",
 	"com.apple.terminusd",
@@ -132,6 +134,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.modelcatalogd",
 	"com.apple.modelmanagerd",
 	"com.apple.visualintelligenced",
+	"com.apple.intelligenceflowd",
+	"com.apple.intelligencecontextd",
+	"com.apple.intelligenceplatformd",
+	"com.apple.intelligencetasksd",
+	"com.apple.callintelligenced",
+	"com.apple.fitnessintelligenced",
+	"com.apple.servicesintelligenced",
 	"com.apple.spotlightknowledged",
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
@@ -156,7 +165,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.telephonyutilities.callservicesd",
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
+	"com.apple.safetyalertsd",
+	"com.apple.sosd",
 	"com.apple.imagent",
+	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
@@ -169,6 +181,11 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
+	"com.apple.sportsd",
+	"com.apple.itunescloudd",
+	"com.apple.icloudmailagent",
+	"com.apple.atc",
+	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
@@ -176,10 +193,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Routine / Maps Push / Health.
+	// Routine / Maps Push / Health / BLE Beaconing / Crowdsourcing.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.healthd",
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.pipelined",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
 	"com.apple.ScreenTimeSettingsAgent",
@@ -208,6 +227,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
 	"com.apple.symptomsd",
+	"com.apple.symptomsd-diag",
+	"com.apple.symptomsd-darwin",
+	"com.apple.symptomsd.distributed",
+	"com.apple.symptomsd.helper",
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 

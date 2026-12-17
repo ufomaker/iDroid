@@ -267,8 +267,10 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 				common[k] = false
 			}
 		}
-		if _, ok := common["SemanticRenderingVersion"]; ok {
-			common["SemanticRenderingVersion"] = 0
+		for _, k := range []string{"SemanticRenderingVersion", "SWFRVersion", "DCProcessorVersion"} {
+			if _, ok := common[k]; ok {
+				common[k] = 0
+			}
 		}
 	}
 	return plist.Marshal(profile, plist.BinaryFormat)

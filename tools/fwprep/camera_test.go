@@ -29,6 +29,8 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 			"initialMemoryPoolSizeDistributionsMB": map[string]any{"Default": 100, "RealTime": 200, "WriteCombine": 50},
 			"BackgroundBlurSupported":              true,
 			"SemanticRenderingVersion":             3,
+			"SWFRVersion":                          2,
+			"DCProcessorVersion":                   1,
 			"softISPSupported":                     true,
 		},
 	}); err != nil {
@@ -120,7 +122,9 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	}
 	common := got["AVCaptureDeviceCommonSettings"].(map[string]any)
 	pools := common["initialMemoryPoolSizeDistributionsMB"].(map[string]any)
-	if pools["RealTime"] != uint64(24) || common["BackgroundBlurSupported"] != false || common["SemanticRenderingVersion"] != uint64(0) {
+	if pools["RealTime"] != uint64(24) || common["BackgroundBlurSupported"] != false ||
+		common["SemanticRenderingVersion"] != uint64(0) || common["SWFRVersion"] != uint64(0) ||
+		common["DCProcessorVersion"] != uint64(0) {
 		t.Fatalf("common camera settings not trimmed: %#v", common)
 	}
 	for _, class := range []string{"AppleCamera", "AppleM2ScalerCSCDriver"} {

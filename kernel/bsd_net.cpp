@@ -2444,7 +2444,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   if (dst && (!vm::range_in_guest(len, 4) || !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), kAddressMax))))
     return Sys::fail(d::EFAULT_);
   Address peer;
-  int conn = accept(fd, peer.ptr(), &peer.len);
+  int conn = accept4(fd, peer.ptr(), &peer.len, 0);
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
   char dev[16] = {};

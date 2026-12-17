@@ -103,6 +103,7 @@ Transfers& transfers() {
 }
 bool g_sileo_enabled = true;  // the packages' IOKit services are published
 int32_t self_pid() { return 4242; }
+bool image_of(int32_t, char*, size_t, ExecImage*) { return false; }
 }  // namespace proc
 
 namespace commpage {

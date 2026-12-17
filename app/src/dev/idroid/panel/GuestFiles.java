@@ -52,6 +52,7 @@ final class GuestFiles {
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root));
+        AppleServicesEnabler.ensureEnabled(root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);

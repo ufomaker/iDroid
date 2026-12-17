@@ -228,9 +228,10 @@ final class Gpu {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                     }
+                    boolean cam = enableCamera && !a.adapt;
                     if (a.probe == Probe.SERVICES)
-                        return serviceOptions(home, true, device == Device.PHONE && enableCamera);
-                    List<String> o = options(c, home, a.small, enableCamera);
+                        return serviceOptions(home, true, device == Device.PHONE && cam);
+                    List<String> o = options(c, home, a.small, cam);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }

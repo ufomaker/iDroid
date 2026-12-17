@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "fairplay.h"
 
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -916,6 +917,43 @@ void add_smc() {
 // before, so without the service every haptic ends at a connection nobody accepts. The
 // actuator here is the audio driver's device (guest/audio), which needs no firmware: the
 // service is there from the start, on a device whose device tree has haptics.
+void add_fairplay() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "com_apple_driver_FairPlayIOKit") return;
+    if (parent < 0 && g_nodes[i].name == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  fairplay::init();
+  auto str = [](const char* v) {
+    Value x;
+    x.t = Value::kString;
+    x.s = v;
+    return x;
+  };
+  auto add_svc = [&](const char* cls_name, const char* uc_name, const char* bundle_id) {
+    Node n;
+    n.name = n.cls = cls_name;
+    n.chain = {cls_name, "FairPlayIOKit", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.props.dict = {{"IOClass", str(cls_name)},
+                    {"IOProviderClass", str("IOResources")},
+                    {"IOUserClientClass", str(uc_name)},
+                    {"IOMatchCategory", str("FairPlayIOKit")},
+                    {"CFBundleIdentifier", str(bundle_id)}};
+    n.parent = parent;
+    g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+  add_svc("com_apple_driver_FairPlayIOKit", "com_apple_driver_FairPlayIOKitUserClient",
+          "com.apple.driver.FairPlayIOKit");
+  add_svc("AvpFairPlayDriver", "AvpFairPlayUserClient", "com.apple.driver.FairPlayIOKit");
+}
+
 void add_haptics() {
   int parent = -1;
   uint64_t top = 0;
@@ -1108,6 +1146,15 @@ void configure_platform() {
       }
     }
   }
+  for (auto& n : g_nodes) {
+    if ((n.planes & 2) && n.name == "product" && !n.props.get("udid-version")) {
+      uint32_t ver = 2;
+      Value v;
+      v.t = Value::kData;
+      v.s.assign(reinterpret_cast<const char*>(&ver), sizeof ver);
+      set_prop(n.props, "udid-version", v);
+    }
+  }
 }
 
 void load() {
@@ -1154,6 +1201,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  add_fairplay();
   add_package_services();  // last: a class of the system's own is never a package's
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
@@ -4124,6 +4172,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(obytes.data(), inband.data(), kBlock);
           const uint8_t command = static_cast<uint8_t>(inband[kCommand]);
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
+        }
+      } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlayDriver" ||
+                 cls == "FairPlayIOKit") {
+        uint32_t out_len = inband_out;
+        std::vector<uint8_t> fp_in(inband.begin(), inband.end());
+        out.ret = fairplay::call(selector, fp_in, &out_len, &obytes);
+        inband_out = out_len;
+        static std::atomic<uint32_t> fp_log_cnt{0};
+        static std::atomic<uint32_t> fp_sel40_cnt{0};
+        static std::atomic<uint32_t> fp_sel26_cnt{0};
+        const bool log_fp = (selector > 5 || out.ret != 0) &&
+            (selector == 40 ? fp_sel40_cnt.fetch_add(1, std::memory_order_relaxed) < 2 :
+             selector == 26 ? fp_sel26_cnt.fetch_add(1, std::memory_order_relaxed) < 4 :
+                              fp_log_cnt.fetch_add(1, std::memory_order_relaxed) < 64);
+        if (log_fp) {
+          char gp[256] = {};
+          proc::ExecImage gi{};
+          proc::image_of(proc::self_pid(), gp, sizeof gp, &gi);
+          const char* b = strrchr(gp, '/');
+          b = b ? b + 1 : (gp[0] ? gp : "?");
+          logf("ikernel: fairplay pid=%d(%s) sel=%u in=%zu out=%u ret=0x%x",
+               proc::self_pid(), b, selector, fp_in.size(), out_len, static_cast<uint32_t>(out.ret));
         }
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
